@@ -124,6 +124,10 @@ def build_app(server: OctopServer) -> FastAPI:
     )
     configure_openapi(app)
     app.state.octop_server = server
+    # The octop_api agent tool calls this app in-process as the conversation's user.
+    from octop.infra.agents.octop_api import bind_loopback_app
+
+    bind_loopback_app(app)
     _install_exception_handlers(app)
 
     if cfg and cfg.cors_origins:
@@ -172,6 +176,7 @@ def build_app(server: OctopServer) -> FastAPI:
         agent_mcp,
         agent_tools,
         agents,
+        app_config,
         auth,
         auth_device,
         auth_ldap,
@@ -184,20 +189,25 @@ def build_app(server: OctopServer) -> FastAPI:
         channels,
         chat,
         cloud,
+        codex_memory_review,
         connectors,
         cron,
         desktop,
         envs,
         experts,
+        file_checkpoints,
         health,
         i18n,
         internal_mcp,
         invites,
         knowledge_bases,
+        managed,
         mbti,
         media_generation,
         memory,
+        memory_mcp,
         memory_portable,
+        memory_sharing,
         memory_storage,
         mobile,
         ollama_models,
@@ -224,9 +234,11 @@ def build_app(server: OctopServer) -> FastAPI:
         users,
         voice,
         workspace,
+        workspace_git,
     )
     from octop.api.routers.decision import router as decision_router
     from octop.api.routers.filesystem import router as filesystem_router
+    from octop.api.routers.memory_defaults import router as memory_defaults_router
     from octop.api.routers.observability import router as observability_router
     from octop.api.routers.providers import admin_router as admin_providers_router
     from octop.api.routers.security import router as security_router
@@ -268,11 +280,13 @@ def build_app(server: OctopServer) -> FastAPI:
             _RouterMount(cron.router, "/api", ["cron"]),
             _RouterMount(settings.router, "/api", ["settings"]),
             _RouterMount(decision_router, "/api", ["settings"]),
+            _RouterMount(memory_defaults_router, "/api", ["settings"]),
             _RouterMount(envs.router, "/api", ["envs"]),
             _RouterMount(search.router, "/api", ["search"]),
             _RouterMount(providers.router, "/api/providers", ["providers"]),
             _RouterMount(voice.router, "/api/voice", ["voice"]),
             _RouterMount(admin.router, "/api/admin", ["admin"]),
+            _RouterMount(app_config.router, "/api", ["admin"]),
             _RouterMount(backup.router, "/api/admin", ["admin"]),
             _RouterMount(admin_providers_router, "/api/admin/providers", ["admin"]),
             _RouterMount(admin_voice_router, "/api/admin/voice/providers", ["admin"]),
@@ -292,10 +306,16 @@ def build_app(server: OctopServer) -> FastAPI:
             _RouterMount(mbti.router, "/api", ["mbti"]),
             _RouterMount(experts.router, "/api", ["experts"]),
             _RouterMount(teams.router, "/api", ["teams"]),
+            _RouterMount(managed.router, "/api", ["agents"]),
             _RouterMount(text_assist.router, "/api", ["text-assist"]),
             _RouterMount(workspace.router, "/api", ["workspace"]),
+            _RouterMount(workspace_git.router, "/api", ["git"]),
+            _RouterMount(file_checkpoints.router, "/api", ["git"]),
             _RouterMount(agent_files.router, "/api", ["agent_files"]),
             _RouterMount(memory.router, "/api", ["memory"]),
+            _RouterMount(memory_sharing.router, "/api", ["memory"]),
+            _RouterMount(codex_memory_review.router, "/api", ["memory"]),
+            _RouterMount(memory_mcp.router, "/api", ["memory"]),
             _RouterMount(memory_portable.router, "/api", ["memory"]),
             _RouterMount(memory_storage.router, "/api", ["memory"]),
             _RouterMount(proactive_care.router, "/api", ["proactive-care"]),
@@ -322,6 +342,14 @@ def build_app(server: OctopServer) -> FastAPI:
                 _RouterMount(mobile.router, "/api", ["mobile"]),
             ],
         )
+
+    # Before the dashboard catch-all so extension routes and static mounts win.
+    from octop.infra.extensions import extension_hooks
+
+    for _name, configure in extension_hooks("configure_app"):
+        configure(app, server)
+
+    # 记忆 MCP 服务在独立的 octop-memory 服务里；Octop 只提供管理代理与专家绑定。
 
     if enable_api_docs:
 

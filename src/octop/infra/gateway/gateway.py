@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 from octop_gateway.channel import ChannelCredentialsError
 from octop_gateway.channels import ChannelKind
 from octop_gateway.manager import ChannelManager
-from octop_gateway.models import ChannelSubject
+from octop_gateway.models import ChannelSubject, ContentPart
 
 from octop.i18n import channel_probe_incomplete, channel_runtime_reason, tr
 from octop.infra.db.lease import LEASE_SECONDS, RECONCILE_SECONDS
@@ -42,7 +42,7 @@ from octop.infra.gateway.ws import (
     WebSocketChannel,
     WebSocketHub,
 )
-from octop.infra.utils.locale import DEFAULT_LOCALE, Locale
+from octop.infra.utils.locale import DEFAULT_LOCALE, Locale, resolve_user_locale
 
 if TYPE_CHECKING:
     from octop.infra.agents.manager import AgentManager
@@ -152,6 +152,7 @@ class Gateway:
         )
         if self._processor is not None:
             self._processor.replace_thread_message_repo(repos.thread_message_repo)
+            self._processor.replace_care_push_repo(repos.care_push_repo)
             self._processor.hitl_coordinator.session_policies.replace_repo(repos.thread_repo)
 
     @property
@@ -286,11 +287,16 @@ class Gateway:
             dispatcher=self._dispatcher,
             usage_repo=self._repos.usage_repo,
             thread_message_repo=self._repos.thread_message_repo,
+            care_push_repo=self._repos.care_push_repo,
             gateway=self,
             trajectory_service=self._trajectory_service,
         )
 
-        self._channel_manager = ChannelManager(channels={})
+        from octop.infra.gateway.channels.telegram_bridge import is_telegram_button_reply
+
+        self._channel_manager = ChannelManager(
+            channels={}, control_message_predicate=is_telegram_button_reply
+        )
         self._channel_manager.set_pre_lock_handler(self._preempt_cancel_on_stop)
         await self._channel_manager.start()
 
@@ -403,6 +409,9 @@ class Gateway:
         return self._repos.channel_repo.get(channel_id)
 
     async def create_channel(self, spec: ChannelCreateSpec) -> ChannelRow:
+        from octop.infra.gateway.channels.telegram_bridge import validate_telegram_config
+
+        validate_telegram_config(str(spec.kind), spec.config)
         config_json = json.dumps(spec.config)
         existing = self._repos.channel_repo.get_by_agent_and_name(spec.agent_id, spec.name)
         if existing is not None:
@@ -431,6 +440,7 @@ class Gateway:
         )
         row = self._repos.channel_repo.get(spec.channel_id)
         assert row is not None
+        self._sync_dm_channel_binding(row)
         if row.enabled:
             await self._safe_register_channel(row)
         else:
@@ -446,6 +456,18 @@ class Gateway:
         config_json: str | None = None,
         enabled: int | None = None,
     ) -> ChannelRow | None:
+        from octop.infra.gateway.channels.telegram_bridge import validate_telegram_config
+
+        existing = self._repos.channel_repo.get(channel_id)
+        previous_kind = existing.kind if existing is not None else None
+        effective_kind = kind or (existing.kind if existing else "")
+        if effective_kind == "telegram":
+            config = (
+                json.loads(config_json)
+                if config_json is not None
+                else (self._config_from_row(existing) if existing else {})
+            )
+            validate_telegram_config(effective_kind, config)
         self._repos.channel_repo.update(
             channel_id,
             kind=kind,
@@ -454,6 +476,8 @@ class Gateway:
             enabled=bool(enabled) if enabled is not None else None,
         )
         row = self._repos.channel_repo.get(channel_id)
+        if row is not None:
+            self._sync_dm_channel_binding(row, previous_kind=previous_kind)
         await self._unregister(channel_id)
         if row and row.enabled:
             await self._safe_register_channel(row)
@@ -462,9 +486,32 @@ class Gateway:
         return row
 
     async def delete_channel(self, channel_id: str) -> None:
+        row = self._repos.channel_repo.get(channel_id)
         self._repos.channel_repo.delete(channel_id)
+        if row is not None:
+            self._repos.session_repo.clear_dm_channel(
+                agent_id=row.agent_id,
+                channel_type=row.kind,
+                channel_id=row.channel_id,
+            )
         await self._unregister(channel_id)
         self._runtime_status.pop(channel_id, None)
+
+    def _sync_dm_channel_binding(
+        self, row: ChannelRow, *, previous_kind: str | None = None
+    ) -> None:
+        """Keep direct-message sessions on the binding just saved."""
+        if previous_kind and previous_kind != row.kind:
+            self._repos.session_repo.clear_dm_channel(
+                agent_id=row.agent_id,
+                channel_type=previous_kind,
+                channel_id=row.channel_id,
+            )
+        self._repos.session_repo.assign_dm_channel(
+            agent_id=row.agent_id,
+            channel_type=row.kind,
+            channel_id=row.channel_id,
+        )
 
     def require_session(self, agent_id: str, session_key: str) -> SessionRow:
         """Return a session after validating its owning agent."""
@@ -531,17 +578,24 @@ class Gateway:
             if ThreadRegistry.is_virtual_channel(session.channel_type):
                 self._bump_virtual_session(session, title_source or text)
 
-    @staticmethod
-    def _channel_id_for_session(session: SessionRow) -> str:
+    def _channel_id_for_session(self, session: SessionRow) -> str:
         if session.channel_type == ThreadRegistry.CHANNEL_DASHBOARD:
             return WS_CHANNEL_ID
         if session.channel_type == ThreadRegistry.CHANNEL_CLI:
             return CLI_CHANNEL_ID
-        if not session.channel_id:
-            raise ValueError(
-                f"session is IM ({session.channel_type!r}) but has no channel_id bound"
-            )
-        return session.channel_id
+        if ThreadRegistry.is_virtual_channel(session.channel_type):
+            if not session.channel_id:
+                raise ValueError(f"session is {session.channel_type!r} but has no channel_id bound")
+            return session.channel_id
+        channel_id = session.channel_id
+        if channel_id and self.get_channel(channel_id) is not None:
+            return channel_id
+        locale = resolve_user_locale(
+            user_repo=self._repos.user_repo,
+            user_id=session.user_id,
+            channel_type=session.channel_type,
+        )
+        raise ValueError(tr("channel.delivery_unbound", locale))
 
     def _resolve_push_subject(self, session: SessionRow) -> ChannelSubject:
         """Build ChannelSubject from session; IM routing enrichment is in octop-gateway."""
@@ -653,6 +707,25 @@ class Gateway:
             return
         await manager.push_text(channel_id, subject, cleaned)
 
+    async def push_content(
+        self,
+        channel_type: str,
+        channel_id: str,
+        subject: ChannelSubject,
+        parts: list[ContentPart],
+    ) -> None:
+        """Proactively push files or images to an IM user via ChannelManager.
+
+        Team member turns finish outside the inbound reply loop, so media cannot
+        ride a ``MessageEvent``. ``channel_type`` matches :meth:`push_text`;
+        routing uses ``channel_id``.
+        """
+        del channel_type
+        if not parts:
+            return
+        manager = self._require_channel_manager()
+        await manager.push_content(channel_id, subject, parts)
+
     async def probe_channel(
         self, channel_id: str, *, locale: Locale = DEFAULT_LOCALE
     ) -> dict[str, Any]:
@@ -705,6 +778,9 @@ class Gateway:
             raise RuntimeError("gateway not booted")
 
         try:
+            from octop.infra.gateway.channels.telegram_bridge import validate_telegram_config
+
+            validate_telegram_config(row.kind, raw_cfg)
             await manager.probe_channel(
                 row.kind,
                 raw_cfg,
@@ -855,6 +931,17 @@ class Gateway:
         processor = processor_for_response_mode(self._processor, response_mode)
         if row.kind == "weixin" and response_mode == "stream":
             processor = wrap_weixin_stream_processor(processor)
+        if row.kind == "telegram":
+            from octop.infra.gateway.channels.telegram_bridge import (
+                TelegramBridge,
+                validate_telegram_config,
+            )
+
+            validate_telegram_config(row.kind, config)
+            # Wrap once: the bridge sends choice menus on COMPLETED, so a second layer
+            # would push every menu twice.
+            if not isinstance(processor, TelegramBridge):
+                processor = TelegramBridge(self, processor, row.channel_id)
         manager = self._require_channel_manager()
         await manager.add_channel(
             row.kind,

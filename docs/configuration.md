@@ -189,6 +189,8 @@ Each variable, when set, takes precedence over the matching key in
 | `OCTOP_ENABLE_API_DOCS` | bool | `false` | Expose Scalar API docs at `/api/docs` |
 | `OCTOP_REQUIRE_SETUP_PASSWORD` | bool | `true` | Require wizard password during initial setup |
 | `OCTOP_MAX_UPLOAD_MB` | int | `100` | Max upload size in MiB for chat attachments, IM inbound, and knowledge documents (1–1024) |
+| `OCTOP_SSRF_ALLOWLIST` | comma-sep list | empty | Outbound targets that may be private / LAN addresses for voice providers, OAuth MCP discovery and token calls, and other guarded probes: host names (`whisper.corp`), `.suffix` domains (`.lan`) or CIDRs (`192.168.1.0/24`). Targets are still resolved and pinned to the checked IP. Listing a name trusts its DNS answers. Empty keeps the default public-https-only policy |
+| `OCTOP_SSRF_ALLOW_HTTP` | bool | `false` | Let targets in `OCTOP_SSRF_ALLOWLIST` use plain `http`; everything else stays https-only |
 | `OCTOP_DATABASE_URL` | string | empty | Full DSN — overrides the `OCTOP_DATABASE_*` fields below |
 | `OCTOP_DATABASE_DRIVER` | `sqlite` \| `postgresql` | `sqlite` | Storage backend |
 | `OCTOP_DATABASE_SQLITE_PATH` | path | `octop.db` | SQLite file path (relative to `OCTOP_HOME` unless absolute) |
@@ -214,8 +216,8 @@ remains in effect. `database_env_configured()` returns `True` when any
 `OCTOP_DATABASE_*` is set, which lets `OctopServer.start()` pick the
 configured backend at boot.
 
-**Docker Compose:** put `OCTOP_DATABASE_*` in `docker/.env` *and* ensure
-they are listed under `environment:` in `docker/docker-compose.yml`
+**Docker Compose:** put `OCTOP_DATABASE_*` in `deploy/docker/.env` *and* ensure
+they are listed under `environment:` in `deploy/docker/docker-compose.yml`
 (Compose uses `.env` for interpolation only; unset keys do not enter the
 container). Writing the same keys to the mounted `~/.octop/env` also works.
 
@@ -225,7 +227,7 @@ originals are stored in that same database (`public.skill_package_files` and
 (`public.knowledge_chunks`). Names sit next to `skill_packages` and
 `knowledge_bases`. SQLite keeps the local `skill-packages/` and
 `knowledge/` directories. The `vector` extension is not created by Octop
-migrations; enable it with `docker/postgres/init-vector.sql` or
+migrations; enable it with `deploy/docker/postgres/init-vector.sql` or
 `CREATE EXTENSION vector` before indexing knowledge. There is no sqlite→PostgreSQL
 content migration in this release — pick the driver at install time.
 
@@ -250,7 +252,7 @@ no automatic SQLite→PG memory data migration.
 
 PostgreSQL **extensions** (e.g. `vector`) are instance-level ops, not
 control-plane migrations. Local compose enables `vector` via
-`docker/postgres/init-vector.sql`; managed databases need a DBA /
+`deploy/docker/postgres/init-vector.sql`; managed databases need a DBA /
 provider toggle. See [ADR 002](./adr/002-database-backends.md).
 
 ### Scheduled SQLite checkpoint backups

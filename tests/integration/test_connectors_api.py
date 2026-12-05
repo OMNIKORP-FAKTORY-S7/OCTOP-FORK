@@ -515,7 +515,13 @@ async def test_catalog_weknora_dify_last(env):
     assert kinds.index("obsidian-cli") < kinds.index("weknora")
     assert kinds.index("wecom-cli") < kinds.index("dify")
     assert kinds.index("didi") < kinds.index("weknora")
-    assert kinds[-2:] == ["weknora", "dify"]
+    assert kinds.index("weknora") < kinds.index("dify")
+    assert kinds.index("dify") < kinds.index("github")
+    assert kinds.index("github") < kinds.index("gitea")
+    assert "kdocs" in kinds
+    assert "eastmoney-mxds" in kinds
+    assert "cnb" in kinds
+    assert "wps-knowledgebase" in kinds
 
 
 async def test_obsidian_cli_install_registers_binary(
@@ -661,6 +667,38 @@ async def test_patch_custom_mcp_server_default_open_only(env):
     )
     assert patch_off.status_code == 200
     assert "default_open" not in patch_off.json()["servers"]["linear"]
+
+
+async def test_custom_mcp_requires_connector_custom_permission(env):
+    c, _, admin_auth, _ = env
+    denied_auth = await create_user(c, admin_auth, username="no_custom_mcp", permissions=[])
+    stdio = {"transport": "stdio", "command": "python"}
+
+    probed = await c.post(
+        "/api/connectors/custom-mcp/test",
+        headers=denied_auth,
+        json={"server": stdio},
+    )
+    assert probed.status_code == 403
+    assert probed.json()["error"]["code"] == "FORBIDDEN"
+    assert probed.json()["error"]["details"]["permission"] == "connector_custom"
+
+    listed = await c.get("/api/connectors/custom-mcp", headers=denied_auth)
+    assert listed.status_code == 403
+
+    saved = await c.put(
+        "/api/connectors/custom-mcp",
+        headers=denied_auth,
+        json={"servers": {"local": stdio}},
+    )
+    assert saved.status_code == 403
+
+    allowed_auth = await create_user(
+        c, admin_auth, username="custom_mcp_user", permissions=["connector_custom"]
+    )
+    listed_ok = await c.get("/api/connectors/custom-mcp", headers=allowed_auth)
+    assert listed_ok.status_code == 200
+    assert listed_ok.json()["servers"] == {}
 
 
 async def test_shared_custom_mcp_is_visible_with_collision_safe_name(env):
@@ -1060,7 +1098,7 @@ async def test_oauth_callback_escapes_error_html(env, exchange_error):
         state_id=state_id,
         state=state_id,
         user_id=user_id,
-        kind="notion",
+        kind="custom-mcp",
         code_verifier="verifier",
         redirect_after="/connectors",
     )
@@ -1076,3 +1114,232 @@ async def test_oauth_callback_escapes_error_html(env, exchange_error):
     assert response.status_code == 400
     assert payload not in response.text
     assert escape(payload) in response.text
+
+
+@pytest.mark.parametrize(
+    ("error", "status"), [("access_denied", "cancelled"), ("server_error", "error")]
+)
+async def test_a_cancelled_or_refused_authorization_is_reported_to_the_opener(env, error, status):
+    c, srv, auth, _ = env
+    user_id = await resolve_user_id(c, auth, "admin")
+    state_id = new_ulid()
+    srv.services.repos.connector_repo.create_oauth_state(
+        state_id=state_id,
+        state="opaque-state",
+        user_id=user_id,
+        kind="custom-mcp",
+        code_verifier="verifier",
+        redirect_after="/chat/agent-1?x=1",
+    )
+
+    response = await c.get(
+        "/api/connectors/oauth/callback", params={"error": error, "state": "opaque-state"}
+    )
+
+    assert response.status_code == 400
+    assert f'"status": "{status}"' in response.text
+    assignment = re.search(r"window.location.href = (.*);", response.text)
+    assert assignment is not None
+    target = urlsplit(json.loads(assignment.group(1)))
+    assert target.path == "/chat/agent-1"
+    assert parse_qs(target.query) == {
+        "x": ["1"],
+        "oauth_state": [state_id],
+        "oauth_error": [status],
+    }
+    # The state is used up, and the outcome is waiting for a page that polls.
+    assert srv.services.repos.connector_repo.consume_oauth_state("opaque-state") is None
+    pending = await c.get(f"/api/connectors/oauth/pending/{state_id}", headers=auth)
+    assert pending.status_code == 200
+    assert pending.json()["status"] == status
+    assert pending.json()["tokens"] == {}
+
+
+async def test_a_cancelled_catalog_authorization_keeps_the_plain_callback_page(env):
+    c, srv, auth, _ = env
+    user_id = await resolve_user_id(c, auth, "admin")
+    state_id = new_ulid()
+    srv.services.repos.connector_repo.create_oauth_state(
+        state_id=state_id,
+        state="catalog-state",
+        user_id=user_id,
+        kind="notion",
+        code_verifier="verifier",
+        redirect_after="/connectors",
+    )
+
+    response = await c.get(
+        "/api/connectors/oauth/callback",
+        params={"error": "access_denied", "state": "catalog-state"},
+    )
+
+    assert response.status_code == 400
+    assert "octop:connector-oauth" not in response.text
+    pending = await c.get(f"/api/connectors/oauth/pending/{state_id}", headers=auth)
+    assert pending.status_code == 404
+
+
+async def test_a_failed_token_exchange_is_reported_as_an_error(env):
+    c, srv, auth, _ = env
+    user_id = await resolve_user_id(c, auth, "admin")
+    state_id = new_ulid()
+    srv.services.repos.connector_repo.create_oauth_state(
+        state_id=state_id,
+        state=state_id,
+        user_id=user_id,
+        kind="custom-mcp",
+        code_verifier="verifier",
+        redirect_after="/connectors",
+    )
+    with patch(
+        "octop.api.routers.connectors.exchange_oauth_code",
+        new_callable=AsyncMock,
+        side_effect=ValueError("invalid_grant"),
+    ):
+        response = await c.get(
+            "/api/connectors/oauth/callback", params={"code": "c", "state": state_id}
+        )
+
+    assert response.status_code == 400
+    assert '"status": "error"' in response.text
+    pending = await c.get(f"/api/connectors/oauth/pending/{state_id}", headers=auth)
+    assert pending.json()["status"] == "error"
+    assert "invalid_grant" in pending.json()["message"]
+
+
+async def test_custom_mcp_mutation_requires_permission(env):
+    c, _, admin_auth, _ = env
+    user_auth = await create_user(
+        c,
+        admin_auth,
+        username="no_custom_mcp",
+        permissions=["connector_builtin"],
+    )
+    denied = await c.put(
+        "/api/connectors/custom-mcp",
+        headers=user_auth,
+        json={"servers": {"local": {"transport": "stdio", "command": "npx"}}},
+    )
+    assert denied.status_code == 403
+    probe = await c.post(
+        "/api/connectors/custom-mcp/test",
+        headers=user_auth,
+        json={"server": {"transport": "stdio", "command": "npx"}},
+    )
+    assert probe.status_code == 403
+
+
+async def test_wps_browser_login_routes(env):
+    c, _, auth, _ = env
+    start = await c.post(
+        "/api/connectors/auth/kdocs/browser-login/start",
+        headers=auth,
+        json={},
+    )
+    assert start.status_code == 200
+    body = start.json()
+    assert body["kind"] == "kdocs"
+    assert body["code"]
+    assert body["authorize_url"].startswith(
+        "https://mcp-center.wps.cn/kdocs-auth/auth-guide?auth_code="
+    )
+
+    with patch(
+        "octop.api.routers.connectors.poll_wps_browser_login",
+        new_callable=AsyncMock,
+        return_value={"status": "authorized", "token": "kdocs-route-token"},
+    ) as mocked_poll:
+        polled = await c.post(
+            "/api/connectors/auth/kdocs/browser-login/poll",
+            headers=auth,
+            json={"code": body["code"]},
+        )
+    assert polled.status_code == 200
+    assert polled.json() == {"status": "authorized", "token": "kdocs-route-token"}
+    mocked_poll.assert_awaited_once()
+
+    unsupported = await c.post(
+        "/api/connectors/auth/github/browser-login/start",
+        headers=auth,
+        json={},
+    )
+    assert unsupported.status_code == 400
+
+
+async def test_cnb_browser_login_routes_and_pat_switch_clears_refresh_token(env):
+    c, server, auth, _ = env
+    long_device_code = "cnb_dc_" + "X" * 90
+    with patch(
+        "octop.api.routers.connectors.start_wps_browser_login",
+        new_callable=AsyncMock,
+        return_value={
+            "kind": "cnb",
+            "code": long_device_code,
+            "authorize_url": "https://cnb.cool/oauth2/device/verify?user_code=zHgPw93L",
+            "user_code": "zHgPw93L",
+            "expires_in": 599,
+            "interval": 5,
+        },
+    ) as mocked_start:
+        start = await c.post(
+            "/api/connectors/auth/cnb/browser-login/start",
+            headers=auth,
+            json={},
+        )
+    assert start.status_code == 200
+    assert start.json()["user_code"] == "zHgPw93L"
+    assert start.json()["authorize_url"].startswith("https://cnb.cool/oauth2/device/")
+    mocked_start.assert_awaited_once_with("cnb", base_url="")
+
+    with patch(
+        "octop.api.routers.connectors.poll_wps_browser_login",
+        new_callable=AsyncMock,
+        return_value={
+            "status": "authorized",
+            "token": "cnb-oauth-tok",
+            "refresh_token": "cnb-oauth-rt",
+            "expires_in": 3600,
+            "oauth_client_id": "cnb_cli",
+        },
+    ):
+        polled = await c.post(
+            "/api/connectors/auth/cnb/browser-login/poll",
+            headers=auth,
+            json={"code": long_device_code},
+        )
+    assert polled.status_code == 200
+    assert polled.json()["token"] == "cnb-oauth-tok"
+    assert polled.json()["refresh_token"] == "cnb-oauth-rt"
+
+    created = await c.post(
+        "/api/connector-instances",
+        headers=auth,
+        json={
+            "kind": "cnb",
+            "display_name": "CNB OAuth",
+            "credentials": {
+                "token": "cnb-oauth-tok",
+                "refresh_token": "cnb-oauth-rt",
+                "expires_in": 3600,
+                "oauth_client_id": "cnb_cli",
+            },
+        },
+    )
+    assert created.status_code == 201
+    instance_id = created.json()["instance_id"]
+    svc = _connector_service(server)
+    stored = svc.decrypt(instance_id)
+    assert stored["refresh_token"] == "cnb-oauth-rt"
+    assert isinstance(stored["expires_at"], int)
+
+    patched = await c.patch(
+        f"/api/connector-instances/{instance_id}",
+        headers=auth,
+        json={"credentials": {"token": "cnb-manual-pat"}},
+    )
+    assert patched.status_code == 200
+    updated = svc.decrypt(instance_id)
+    assert updated["token"] == "cnb-manual-pat"
+    assert "refresh_token" not in updated
+    assert "expires_at" not in updated
+    assert "oauth_client_id" not in updated

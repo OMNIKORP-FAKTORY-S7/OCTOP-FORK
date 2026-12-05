@@ -14,7 +14,9 @@ from octop.cli.support.db import (
 )
 from octop.infra.agents.experts.catalog import ExpertCatalog, default_library_root
 from octop.infra.agents.providers.model_flags import is_local_runtime_provider
-from octop.infra.cron.task_type import normalize_cron_task_type, require_cron_prompt
+from octop.infra.cron.script_policy import assert_cron_script_allowed
+from octop.infra.cron.session_target import thread_target_key
+from octop.infra.cron.task_type import normalize_cron_task
 from octop.infra.cron.trigger import build_trigger
 from octop.infra.errors import ErrorCode, OctopError
 from octop.infra.gateway.threads import ThreadRegistry
@@ -186,7 +188,12 @@ def delete_user_offline(username: str, *, home: Path | None = None) -> None:
 
 
 async def _ensure_dashboard_session(
-    services: Any, *, agent_id: str, user_id: int, session_key: str
+    services: Any,
+    *,
+    agent_id: str,
+    user_id: int,
+    session_key: str,
+    channel_type: str = ThreadRegistry.CHANNEL_DASHBOARD,
 ) -> None:
     registry = ThreadRegistry(
         session_repo=services.session_repo,
@@ -196,7 +203,7 @@ async def _ensure_dashboard_session(
         session_key=session_key,
         agent_id=agent_id,
         user_id=user_id,
-        channel_type=ThreadRegistry.CHANNEL_DASHBOARD,
+        channel_type=channel_type,
     )
 
 
@@ -214,19 +221,56 @@ def create_cron_offline(
     prompt: str,
     fresh_thread: bool = False,
     task_type: str = "agent",
+    thread_id: str | None = None,
+    allow_all: bool = False,
+    script_lang: str | None = None,
+    script_source: str | None = None,
+    script_path: str | None = None,
     home: Path | None = None,
 ) -> dict[str, Any]:
     build_trigger(trigger)
-    cleaned_prompt = require_cron_prompt(prompt)
+    task = normalize_cron_task(
+        task_type=task_type,
+        prompt=prompt,
+        allow_all=allow_all,
+        script_lang=script_lang,
+        script_source=script_source,
+        script_path=script_path,
+    )
+    cleaned_prompt = task.prompt
+    pinned = (thread_id or "").strip()
     session_key = ThreadRegistry.dashboard_key(agent_id=agent_id, user_id=user_id)
+    channel_type = ThreadRegistry.CHANNEL_DASHBOARD
     with open_cli_services(home) as svc:
         if svc.agent_repo.get(agent_id) is None:
             raise OctopError(ErrorCode.AGENT_NOT_FOUND, f"agent {agent_id!r} not found")
-        asyncio.run(
-            _ensure_dashboard_session(
-                svc, agent_id=agent_id, user_id=user_id, session_key=session_key
+        if task.task_type == "script":
+            assert_cron_script_allowed(
+                svc.repos,
+                agent_id=agent_id,
+                user_id=user_id,
             )
-        )
+        if pinned:
+            thread = svc.thread_repo.get(pinned)
+            if thread is None or thread.agent_id != agent_id:
+                raise OctopError(ErrorCode.NOT_FOUND, f"thread {pinned!r} not found")
+            if thread.user_id != user_id:
+                raise OctopError(ErrorCode.FORBIDDEN, "thread not owned by user")
+            session_key = thread_target_key(pinned)
+            channel_type = thread.channel_type
+            ensure_key = thread.session_key
+        else:
+            ensure_key = session_key
+        if svc.session_repo.get(ensure_key) is None:
+            asyncio.run(
+                _ensure_dashboard_session(
+                    svc,
+                    agent_id=agent_id,
+                    user_id=user_id,
+                    session_key=ensure_key,
+                    channel_type=channel_type,
+                )
+            )
         cron_id = new_cron_id()
         svc.cron_repo.create(
             cron_id=cron_id,
@@ -237,7 +281,11 @@ def create_cron_offline(
             session_key=session_key,
             fresh_thread=fresh_thread,
             model=None,
-            task_type=normalize_cron_task_type(task_type),
+            task_type=task.task_type,
+            allow_all=task.allow_all,
+            script_lang=task.script_lang,
+            script_source=task.script_source,
+            script_path=task.script_path,
         )
         row = svc.cron_repo.get(cron_id)
         assert row is not None
@@ -277,6 +325,7 @@ def delete_agent_offline(agent_id: str, *, home: Path | None = None) -> None:
     from octop.infra.agents.memory.thread_cleanup import (
         agent_config_from_row,
         delete_agent_memory_and_checkpoints,
+        runtime_memory_namespace_for,
     )
     from octop.infra.agents.workspace.dir import workspace_dir_from_config_json
 
@@ -295,6 +344,10 @@ def delete_agent_offline(agent_id: str, *, home: Path | None = None) -> None:
             octop_config=svc.config,
             workspace_dir=workspace_dir,
             paths=svc.paths,
+            namespace=runtime_memory_namespace_for(
+                agent_id,
+                svc.agent_repo.list_all(include_disabled=True),
+            ),
         )
         try:
             from octop.infra.agents.workspace.dir import remove_agent_host_dirs
@@ -491,6 +544,11 @@ def create_channel_offline(
         )
         row = svc.channel_repo.get(channel_id)
         assert row is not None
+        svc.session_repo.assign_dm_channel(
+            agent_id=row.agent_id,
+            channel_type=row.kind,
+            channel_id=row.channel_id,
+        )
         return _channel_row_to_dict(row)
 
 
@@ -515,6 +573,11 @@ def patch_channel_offline(
         )
         updated = svc.channel_repo.get(channel_id)
         assert updated is not None
+        svc.session_repo.assign_dm_channel(
+            agent_id=updated.agent_id,
+            channel_type=updated.kind,
+            channel_id=updated.channel_id,
+        )
         return _channel_row_to_dict(updated)
 
 
@@ -524,6 +587,11 @@ def delete_channel_offline(agent_id: str, channel_id: str, *, home: Path | None 
         if row is None or row.agent_id != agent_id:
             raise OctopError(ErrorCode.NOT_FOUND, f"channel {channel_id!r} not found")
         svc.channel_repo.delete(channel_id)
+        svc.session_repo.clear_dm_channel(
+            agent_id=row.agent_id,
+            channel_type=row.kind,
+            channel_id=row.channel_id,
+        )
 
 
 # ── Threads ──────────────────────────────────────────────────────────────────

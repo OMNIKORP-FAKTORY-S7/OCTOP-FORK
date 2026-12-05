@@ -16,7 +16,7 @@ from starlette.websockets import WebSocketState
 from octop.api.common.agent import assert_agent_access
 from octop.api.deps import resolve_user_from_token
 from octop.api.routers.chat.models import UserTurnWsFrame
-from octop.api.routers.chat.sse import json_chunk_default
+from octop.api.routers.chat.sse import dumps_ws_frame
 from octop.api.routers.chat.turn import (
     build_dashboard_inbound,
     prepare_dashboard_turn,
@@ -24,7 +24,7 @@ from octop.api.routers.chat.turn import (
 )
 from octop.infra.agents.teams.team_manager import subscribe_with_member_catchup
 from octop.infra.bridge.ids import parse_bridge_agent_id
-from octop.infra.errors import OctopError
+from octop.infra.errors import ErrorCode, OctopError
 from octop.infra.gateway.steer import SteerAdmitOk, SteerAdmitReject, SteerCoordinator
 from octop.infra.gateway.steer.types import preview_text
 from octop.infra.gateway.threads import thread_visible_to
@@ -37,6 +37,18 @@ router = APIRouter()
 
 def _ws_thread_visible(row: Any, agent_id: str, user_id: int) -> bool:
     return row is not None and row.agent_id == agent_id and thread_visible_to(row, user_id)
+
+
+def _prepare_error_frame(exc: OctopError) -> dict[str, Any]:
+    """Error frame for a turn rejected before it started.
+
+    The code lets the chat offer a fix; for connectors waiting for
+    authorization the details say which ones.
+    """
+    frame: dict[str, Any] = {"type": "error", "message": str(exc), "error_code": exc.code.value}
+    if exc.code == ErrorCode.CONNECTOR_AUTH_REQUIRED:
+        frame["error_details"] = exc.details
+    return frame
 
 
 @router.websocket("/agents/{agent_id}/chat/ws")
@@ -85,9 +97,10 @@ async def dashboard_chat_ws(
     async def send_frame(frame: dict[str, Any]) -> None:
         if websocket.application_state != WebSocketState.CONNECTED:
             return
-        await websocket.send_text(
-            json.dumps(frame, ensure_ascii=False, default=json_chunk_default),
-        )
+        payload = await dumps_ws_frame(frame)
+        if websocket.application_state != WebSocketState.CONNECTED:
+            return
+        await websocket.send_text(payload)
 
     hub.register(connection_id, send_frame)
 
@@ -213,7 +226,7 @@ async def dashboard_chat_ws(
                     turn=turn,
                 )
             except OctopError as exc:
-                await send_frame({"type": "error", "message": str(exc)})
+                await send_frame(_prepare_error_frame(exc))
                 await send_frame({"type": "done"})
                 continue
 
@@ -321,9 +334,10 @@ async def _bridge_chat_ws(
     async def send_frame(frame: dict[str, Any]) -> None:
         if websocket.application_state != WebSocketState.CONNECTED:
             return
-        await websocket.send_text(
-            json.dumps(frame, ensure_ascii=False, default=json_chunk_default),
-        )
+        payload = await dumps_ws_frame(frame)
+        if websocket.application_state != WebSocketState.CONNECTED:
+            return
+        await websocket.send_text(payload)
 
     listen_task: asyncio.Task[None] | None = None
     listen_thread_id = ""
@@ -524,6 +538,9 @@ async def _bridge_chat_ws(
                 continue
             turn_payload = frame.model_dump(exclude_none=True)
             turn_payload.pop("type", None)
+            local_directory = payload.get("local_directory")
+            if isinstance(local_directory, str) and local_directory.strip():
+                turn_payload["local_directory"] = local_directory.strip()
             last_thread_id = str(turn.thread_id or last_thread_id).strip()
             if host_turn_task is not None and not host_turn_task.done():
                 if host_turn_ended:

@@ -144,6 +144,7 @@ describe("projectChatAgentOption", () => {
       bridge_connection_icon: null,
       bridge_disconnected: false,
       bridge_inbound: false,
+      managed_runner: null,
     });
   });
 
@@ -345,6 +346,16 @@ describe("agentsSnapshotEqual", () => {
           default_model: null,
           knowledge_base_ids: [],
           mcp_servers: ["mail"],
+        }),
+      ]),
+    ).toBe(false);
+    expect(
+      agentsSnapshotEqual(base, [
+        agent("A", "running", {
+          default_model: null,
+          knowledge_base_ids: [],
+          mcp_servers: [],
+          last_active: 20,
         }),
       ]),
     ).toBe(false);

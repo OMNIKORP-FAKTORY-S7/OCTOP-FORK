@@ -1,14 +1,5 @@
 import { useTranslation } from "react-i18next";
 import { Navigate, useSearchParams } from "react-router-dom";
-import {
-  Archive,
-  KeyRound,
-  Lock,
-  RefreshCw,
-  ShieldCheck,
-  Variable,
-  Activity,
-} from "lucide-react";
 import EnvironmentsPage from "../Environments";
 import { ObservabilitySettingsPanel } from "../Observability";
 import BackupRestorePanel from "../BackupRestore";
@@ -16,6 +7,7 @@ import { HttpsSettingsPanel } from "../HttpsSettings";
 import UpdateConfig from "./UpdateConfig";
 import CaptchaSettingsPanel from "./CaptchaSettings";
 import WebauthnSettingsPanel from "./WebauthnSettings";
+import AppConfigPanel from "./AppConfigPanel";
 import PageShell from "../../../layouts/PageShell";
 import TabBar, { type TabBarItem } from "../../../components/TabLabel/TabBar";
 import tabStyles from "./tabContent.module.less";
@@ -30,16 +22,18 @@ type TabKey =
   | "https"
   | "updates"
   | "captcha"
-  | "webauthn";
+  | "webauthn"
+  | "config";
 
 const TABS: TabBarItem<TabKey>[] = [
-  { key: "env-vars", labelKey: "nav.environments", icon: Variable },
-  { key: "observability", labelKey: "nav.observability", icon: Activity },
-  { key: "backup", labelKey: "nav.backupRestore", icon: Archive },
-  { key: "https", labelKey: "nav.https", icon: Lock },
-  { key: "captcha", labelKey: "nav.loginCaptcha", icon: ShieldCheck },
-  { key: "webauthn", labelKey: "nav.passkeys", icon: KeyRound },
-  { key: "updates", labelKey: "nav.checkUpdates", icon: RefreshCw },
+  { key: "env-vars", labelKey: "nav.environments" },
+  { key: "observability", labelKey: "nav.observability" },
+  { key: "backup", labelKey: "nav.backupRestore" },
+  { key: "https", labelKey: "nav.https" },
+  { key: "captcha", labelKey: "nav.loginCaptcha" },
+  { key: "webauthn", labelKey: "nav.passkeys" },
+  { key: "config", labelKey: "adminAppConfig.title" },
+  { key: "updates", labelKey: "nav.checkUpdates" },
 ];
 
 function parseTab(raw: string | null): TabKey {
@@ -49,7 +43,8 @@ function parseTab(raw: string | null): TabKey {
     raw === "https" ||
     raw === "updates" ||
     raw === "captcha" ||
-    raw === "webauthn"
+    raw === "webauthn" ||
+    raw === "config"
   ) {
     return raw;
   }
@@ -92,6 +87,8 @@ export default function AdvancedSettingsPage() {
         return <CaptchaSettingsPanel />;
       case "webauthn":
         return <WebauthnSettingsPanel />;
+      case "config":
+        return <AppConfigPanel />;
     }
   };
 
@@ -100,7 +97,12 @@ export default function AdvancedSettingsPage() {
       title={t("pageShell.adminAdvanced.title")}
       subtitle={t("pageShell.adminAdvanced.subtitle")}
       tabBar={
-        <TabBar tabs={allowedTabs} activeKey={activeTab} onChange={selectTab} />
+        <TabBar
+          plain
+          tabs={allowedTabs}
+          activeKey={activeTab}
+          onChange={selectTab}
+        />
       }
     >
       <div className={tabStyles.tabContent}>{renderTab()}</div>
